@@ -1501,16 +1501,19 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
             if ((type.flags & ts.TypeFlags.Object) === 0) {
                 return false;
             }
-            const objectType = type as ts.ObjectType;
-            if (
-                (objectType.objectFlags & ts.ObjectFlags.ClassOrInterface) ===
-                0
-            ) {
+            let declared = type as ts.ObjectType;
+            if ((declared.objectFlags & ts.ObjectFlags.Reference) !== 0) {
+                // `Foo<string>` keeps its base types on the generic `Foo<T>`.
+                declared = (declared as ts.TypeReference).target;
+            }
+            if (!declared.isClassOrInterface()) {
                 return false;
             }
-            return ((type as ts.InterfaceType).getBaseTypes() ?? []).some(
-                (baseType) => typeDerivesFromReactiveNode(baseType, visited)
-            );
+            return checker
+                .getBaseTypes(declared)
+                .some((baseType) =>
+                    typeDerivesFromReactiveNode(baseType, visited)
+                );
         }
 
         function isReactiveNodeSymbol(symbol: ts.Symbol): boolean {

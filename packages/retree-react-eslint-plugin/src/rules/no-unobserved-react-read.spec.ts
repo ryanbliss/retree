@@ -105,6 +105,23 @@ ruleTester.run("no-unobserved-react-read", noUnobservedReactRead, {
             `,
         },
         {
+            name: "recognizes an instantiated generic ReactiveNode subtype",
+            code: `
+                import { ReactiveNode } from "@retreejs/core";
+                import { useNode } from "@retreejs/react";
+                ${types}
+                class ValueNode<T> extends ReactiveNode {
+                    owner: Owner = { name: "Ada", team: { name: "Core" } };
+                    constructor(public value: T) { super(); }
+                    get dependencies() { return [this.owner]; }
+                }
+                function ValueOwner({ node }: { node: ValueNode<string> }) {
+                    const state = useNode(node);
+                    return <span>{state.owner.name}</span>;
+                }
+            `,
+        },
+        {
             name: "recognizes ReactiveNode through a re-export barrel",
             code: `
                 import { ReactiveNode } from "./core-barrel.js";

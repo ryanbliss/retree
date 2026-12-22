@@ -80,6 +80,7 @@ Live heap is measured after a forced collection with the program still loaded.
 | Before                                         | 1,945 MB  | 19 s |
 | After, preset unchanged                        | 1,684 MB  | 12 s |
 | After, lint tsconfig with only `.tsx` includes | 1,434 MB  | 11 s |
+| Same, workspace packages as `.d.ts`            | 1,221 MB  | 11 s |
 | Typed parse alone, no rule                     | 1,640 MB  | 10 s |
 
 Deciding whether a `.map`, `.find`, or similar receiver is an array caused about
