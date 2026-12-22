@@ -21,7 +21,7 @@ export const typescript: TSESLint.FlatConfig.ConfigArray = [
     {
         name: "@retreejs/react-eslint-plugin/typescript",
         files: ["**/*.{ts,tsx}"],
-        ignores: ["**/*.spec.{ts,tsx}", "**/*.test.{ts,tsx}"],
+        ignores: ["**/*.d.ts", "**/*.spec.{ts,tsx}", "**/*.test.{ts,tsx}"],
         languageOptions: {
             parser,
             parserOptions: {

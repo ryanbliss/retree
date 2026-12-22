@@ -69,3 +69,21 @@ an increase of about 73.4 MiB. Other warm pairs were closer, but the prototype
 must meet the under-50-MiB gate reproducibly in the dedicated benchmark job
 before Phase C. The 1,000-line p95 and synthetic 100-to-10,000-node scaling
 fixtures are also still outstanding.
+
+### December 21, 2026: large app memory
+
+Linting 490 `.tsx` files in a large app, with a 5,352-file TypeScript program.
+Live heap is measured after a forced collection with the program still loaded.
+
+| Setup                                          | Live heap | Time |
+| ---------------------------------------------- | --------- | ---- |
+| Before                                         | 1,945 MB  | 19 s |
+| After, preset unchanged                        | 1,684 MB  | 12 s |
+| After, lint tsconfig with only `.tsx` includes | 1,434 MB  | 11 s |
+| Same, workspace packages as `.d.ts`            | 1,221 MB  | 11 s |
+| Typed parse alone, no rule                     | 1,640 MB  | 10 s |
+
+Deciding whether a `.map`, `.find`, or similar receiver is an array caused about
+98% of the types the rule created. The rule now asks only when a report,
+observation, or write inside the callback depends on the answer. The remaining
+cost is the typed parse, which any type-aware rule pays.

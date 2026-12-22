@@ -1,9 +1,10 @@
+import { readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import * as parser from "@typescript-eslint/parser";
 import { RuleTester } from "@typescript-eslint/rule-tester";
 import { Linter } from "eslint";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 import { noUnobservedReactRead } from "./no-unobserved-react-read.js";
 
 RuleTester.afterAll = afterAll;
@@ -104,6 +105,59 @@ ruleTester.run("no-unobserved-react-read", noUnobservedReactRead, {
             `,
         },
         {
+            name: "recognizes an instantiated generic ReactiveNode subtype",
+            code: `
+                import { ReactiveNode } from "@retreejs/core";
+                import { useNode } from "@retreejs/react";
+                ${types}
+                class ValueNode<T> extends ReactiveNode {
+                    owner: Owner = { name: "Ada", team: { name: "Core" } };
+                    constructor(public value: T) { super(); }
+                    get dependencies() { return [this.owner]; }
+                }
+                function ValueOwner({ node }: { node: ValueNode<string> }) {
+                    const state = useNode(node);
+                    return <span>{state.owner.name}</span>;
+                }
+            `,
+        },
+        {
+            name: "links hooks on ReactiveNode children to outer observations",
+            code: `
+                import { ReactiveNode } from "@retreejs/core";
+                import { useNode, useTree } from "@retreejs/react";
+                ${types}
+                class ValueNode<T> extends ReactiveNode {
+                    owner: Owner = { name: "Ada", team: { name: "Core" } };
+                    constructor(public value: T) { super(); }
+                    get dependencies() { return []; }
+                }
+                function Sibling({ node }: { node: ValueNode<string> }) {
+                    const state = useNode(node);
+                    const child = state.owner;
+                    const owner = useNode(child);
+                    useNode(state.owner.team);
+                    return <span>{owner.team.name}</span>;
+                }
+                function Tree({ parent }: { parent: { node: ValueNode<string> } }) {
+                    const root = useTree(parent);
+                    const owner = useNode(root.node.owner);
+                    return <span>{owner.team.name}</span>;
+                }
+            `,
+        },
+        {
+            name: "accepts an empty useRaw tuple pattern",
+            code: `
+                import { useRaw } from "@retreejs/react";
+                ${types}
+                function Empty({ project }: { project: Project }) {
+                    const [] = useRaw(project);
+                    return null;
+                }
+            `,
+        },
+        {
             name: "recognizes ReactiveNode through a re-export barrel",
             code: `
                 import { ReactiveNode } from "./core-barrel.js";
@@ -163,6 +217,21 @@ ruleTester.run("no-unobserved-react-read", noUnobservedReactRead, {
                     const state = useNode(project);
                     useEffect(() => console.log(state.owner.name), []);
                     return <button onClick={() => console.log(state.owner.name)}>Read</button>;
+                }
+            `,
+        },
+        {
+            name: "does not inspect callbacks passed to an array-named method of another type",
+            code: `
+                import { useNode } from "@retreejs/react";
+                ${types}
+                declare const scheduler: { map(callback: () => void): void };
+                function ProjectOwner({ project }: { project: Project }) {
+                    const state = useNode(project);
+                    scheduler.map(() => {
+                        console.log(state.owner.name);
+                    });
+                    return <span>{state.title}</span>;
                 }
             `,
         },
@@ -403,6 +472,84 @@ ruleTester.run("no-unobserved-react-read", noUnobservedReactRead, {
             errors: [{ messageId: "unobservedNodeRead" }],
         },
         {
+            name: "ignores writes and hook calls in callbacks of a non-array receiver",
+            code: `
+                import { useNode } from "@retreejs/react";
+                ${types}
+                declare const scheduler: { forEach(callback: () => void): void };
+                function ProjectOwner({ project }: { project: Project }) {
+                    const state = useNode(project);
+                    let owner = state.owner;
+                    scheduler.forEach(() => {
+                        owner = useNode(state.owner);
+                    });
+                    return <span>{owner.name}</span>;
+                }
+            `,
+            errors: [{ messageId: "unobservedNodeRead" }],
+        },
+        {
+            name: "finds the longest observed ancestor among sibling observations",
+            code: `
+                import { useNode, useTree } from "@retreejs/react";
+                ${types}
+                function ProjectTeam({ project }: { project: Project }) {
+                    const state = useNode(project);
+                    useTree(state.tasks);
+                    const owner = useNode(state.owner);
+                    return <span>{state.tasks[0]?.id}{owner.team.name}</span>;
+                }
+            `,
+            errors: [
+                {
+                    messageId: "unobservedNodeRead",
+                    data: {
+                        observedPath: "state.owner",
+                        observingHook: "useNode",
+                        ownerPath: "owner.team",
+                        readPath: "owner.team.name",
+                    },
+                },
+            ],
+        },
+        {
+            name: "checks a component declared inside a non-array callback",
+            code: `
+                import { useNode } from "@retreejs/react";
+                ${types}
+                declare const registry: { map(callback: () => void): void };
+                function Registry({ project }: { project: Project }) {
+                    const state = useNode(project);
+                    registry.map(() => {
+                        const ProjectOwner = () => {
+                            const inner = useNode(project);
+                            return <span>{inner.owner.name}</span>;
+                        };
+                    });
+                    return <span>{state.title}</span>;
+                }
+            `,
+            errors: [{ messageId: "unobservedNodeRead" }],
+        },
+        {
+            name: "reports past an observed ReactiveNode child",
+            code: `
+                import { ReactiveNode } from "@retreejs/core";
+                import { useNode } from "@retreejs/react";
+                ${types}
+                class ProjectNode extends ReactiveNode {
+                    owner: Owner = { name: "Ada", team: { name: "Core" } };
+                    get dependencies() { return []; }
+                }
+                function ProjectTeam({ project }: { project: ProjectNode }) {
+                    const state = useNode(project);
+                    const owner = useNode(state.owner);
+                    return <span>{owner.team.name}</span>;
+                }
+            `,
+            errors: [{ messageId: "unobservedNodeRead" }],
+        },
+        {
             name: "checks for-of collection reads",
             code: `
                 import { useNode } from "@retreejs/react";
@@ -557,6 +704,45 @@ describe("no-unobserved-react-read configuration", () => {
         ).toThrow(
             '@retreejs/no-unobserved-react-read: additionalHooks[0].file is relative ("src/state.ts"), but baseDirectory is not configured. Fix: provide an absolute file path or set baseDirectory to an absolute path.'
         );
+    });
+
+    it("does not infer array receivers when no report depends on them", () => {
+        const fileName = path.join(
+            packageDirectory,
+            "tests/array-callback.tsx"
+        );
+        const program = parser.createProgram(
+            path.join(packageDirectory, "tests/tsconfig.json")
+        );
+        const getTypeAtLocation = vi.spyOn(
+            program.getTypeChecker(),
+            "getTypeAtLocation"
+        );
+        const linter = new Linter({ configType: "flat" });
+        const messages = linter.verify(
+            readFileSync(fileName, "utf8"),
+            [
+                {
+                    files: ["**/*.tsx"],
+                    languageOptions: {
+                        parser,
+                        parserOptions: { programs: [program] },
+                    },
+                    plugins: {
+                        "@retreejs": {
+                            rules: {
+                                "no-unobserved-react-read":
+                                    noUnobservedReactRead,
+                            },
+                        },
+                    },
+                    rules: { "@retreejs/no-unobserved-react-read": "error" },
+                },
+            ],
+            { filename: fileName }
+        );
+        expect(messages).toEqual([]);
+        expect(getTypeAtLocation).not.toHaveBeenCalled();
     });
 
     it("fails clearly when typed parser services are unavailable", () => {
