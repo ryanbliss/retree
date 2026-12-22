@@ -122,6 +122,42 @@ ruleTester.run("no-unobserved-react-read", noUnobservedReactRead, {
             `,
         },
         {
+            name: "links hooks on ReactiveNode children to outer observations",
+            code: `
+                import { ReactiveNode } from "@retreejs/core";
+                import { useNode, useTree } from "@retreejs/react";
+                ${types}
+                class ValueNode<T> extends ReactiveNode {
+                    owner: Owner = { name: "Ada", team: { name: "Core" } };
+                    constructor(public value: T) { super(); }
+                    get dependencies() { return []; }
+                }
+                function Sibling({ node }: { node: ValueNode<string> }) {
+                    const state = useNode(node);
+                    const child = state.owner;
+                    const owner = useNode(child);
+                    useNode(state.owner.team);
+                    return <span>{owner.team.name}</span>;
+                }
+                function Tree({ parent }: { parent: { node: ValueNode<string> } }) {
+                    const root = useTree(parent);
+                    const owner = useNode(root.node.owner);
+                    return <span>{owner.team.name}</span>;
+                }
+            `,
+        },
+        {
+            name: "accepts an empty useRaw tuple pattern",
+            code: `
+                import { useRaw } from "@retreejs/react";
+                ${types}
+                function Empty({ project }: { project: Project }) {
+                    const [] = useRaw(project);
+                    return null;
+                }
+            `,
+        },
+        {
             name: "recognizes ReactiveNode through a re-export barrel",
             code: `
                 import { ReactiveNode } from "./core-barrel.js";
@@ -491,6 +527,24 @@ ruleTester.run("no-unobserved-react-read", noUnobservedReactRead, {
                         };
                     });
                     return <span>{state.title}</span>;
+                }
+            `,
+            errors: [{ messageId: "unobservedNodeRead" }],
+        },
+        {
+            name: "reports past an observed ReactiveNode child",
+            code: `
+                import { ReactiveNode } from "@retreejs/core";
+                import { useNode } from "@retreejs/react";
+                ${types}
+                class ProjectNode extends ReactiveNode {
+                    owner: Owner = { name: "Ada", team: { name: "Core" } };
+                    get dependencies() { return []; }
+                }
+                function ProjectTeam({ project }: { project: ProjectNode }) {
+                    const state = useNode(project);
+                    const owner = useNode(state.owner);
+                    return <span>{owner.team.name}</span>;
                 }
             `,
             errors: [{ messageId: "unobservedNodeRead" }],

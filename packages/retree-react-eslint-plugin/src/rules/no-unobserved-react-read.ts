@@ -56,6 +56,11 @@ interface Provenance {
     path: readonly string[];
     raw: boolean;
     rawBasePath?: readonly string[];
+    /**
+     * Reached through a ReactiveNode or decorated member, whose updates the
+     * rule can't model. Hooks may still observe it, but reads aren't reported.
+     */
+    unmodeled?: boolean;
 }
 
 interface Converter {
@@ -612,6 +617,16 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                 return result;
             }
 
+            function resolveModeledValue(
+                expression: TSESTree.Expression
+            ): Provenance | undefined {
+                const value = resolveValue(expression);
+                if (value?.kind !== "provenance" || value.unmodeled) {
+                    return undefined;
+                }
+                return value;
+            }
+
             function resolveValueUncached(
                 unwrapped: TSESTree.Expression
             ): ValueInfo | undefined {
@@ -655,6 +670,7 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                         origin: rawValue.origin,
                         path: rawValue.path,
                         raw: false,
+                        unmodeled: rawValue.unmodeled,
                     };
                 }
                 if (unwrapped.type === AST_NODE_TYPES.MemberExpression) {
@@ -667,13 +683,19 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                         return undefined;
                     }
                     const key = getMemberKey(unwrapped);
+                    if (key === undefined) {
+                        return undefined;
+                    }
                     if (
-                        key === undefined ||
-                        // Cheaper first: a ReactiveNode owner settles this
-                        // without inferring the member's own type.
-                        hasUnmodeledRetreeSemantics(unwrapped) ||
-                        !isObjectLike(unwrapped)
+                        objectValue.unmodeled ||
+                        hasUnmodeledRetreeSemantics(unwrapped)
                     ) {
+                        return {
+                            ...appendPath(objectValue, key),
+                            unmodeled: true,
+                        };
+                    }
+                    if (!isObjectLike(unwrapped)) {
                         return undefined;
                     }
                     return appendPath(objectValue, key);
@@ -755,6 +777,7 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                         ...nodeValue,
                         raw: true,
                         rawBasePath: nodeValue.path,
+                        unmodeled: false,
                     };
                     if (descriptor.result === "value") {
                         return rawValue;
@@ -772,6 +795,7 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                     ...nodeValue,
                     raw: false,
                     rawBasePath: undefined,
+                    unmodeled: false,
                 };
                 if (descriptor.result === "tuple-first") {
                     return { kind: "tuple", first: observedValue };
@@ -784,7 +808,10 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                 call: TSESTree.CallExpression
             ): Provenance | undefined {
                 const existing = resolveValue(argument);
-                if (existing?.kind === "provenance") {
+                if (
+                    existing?.kind === "provenance" &&
+                    !(existing.raw && existing.unmodeled)
+                ) {
                     if (existing.raw) {
                         return undefined;
                     }
@@ -870,7 +897,7 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                     if (value.kind === "tuple") {
                         let changed = false;
                         const first = pattern.elements[0];
-                        if (first !== null) {
+                        if (first !== null && first !== undefined) {
                             changed =
                                 bindPatternElement(first, value.first) ||
                                 changed;
@@ -895,7 +922,8 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                 }
                 if (
                     pattern.type === AST_NODE_TYPES.ObjectPattern &&
-                    value.kind === "provenance"
+                    value.kind === "provenance" &&
+                    !value.unmodeled
                 ) {
                     let changed = false;
                     for (const property of pattern.properties) {
@@ -970,9 +998,9 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                 if (callback === undefined || !isFunctionNode(callback)) {
                     return false;
                 }
-                const collection = resolveValue(call.callee.object);
+                const collection = resolveModeledValue(call.callee.object);
                 if (
-                    collection?.kind !== "provenance" ||
+                    collection === undefined ||
                     !isArrayLike(call.callee.object)
                 ) {
                     return false;
@@ -997,8 +1025,8 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
             function bindForOfValue(
                 statement: TSESTree.ForOfStatement
             ): boolean {
-                const collection = resolveValue(statement.right);
-                if (collection?.kind !== "provenance") {
+                const collection = resolveModeledValue(statement.right);
+                if (collection === undefined) {
                     return false;
                 }
                 const element = appendPath(collection, "*");
@@ -1028,8 +1056,8 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                 if (flattened === undefined) {
                     return;
                 }
-                const baseValue = resolveValue(flattened.base);
-                if (baseValue?.kind !== "provenance") {
+                const baseValue = resolveModeledValue(flattened.base);
+                if (baseValue === undefined) {
                     return;
                 }
 
@@ -1069,8 +1097,8 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                 ) {
                     return;
                 }
-                const value = resolveValue(declaration.init);
-                if (value?.kind !== "provenance") {
+                const value = resolveModeledValue(declaration.init);
+                if (value === undefined) {
                     return;
                 }
                 validateObjectPattern(
@@ -1085,8 +1113,8 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                 expression: TSESTree.Expression,
                 reported: Set<string>
             ): void {
-                const value = resolveValue(expression);
-                if (value?.kind !== "provenance") {
+                const value = resolveModeledValue(expression);
+                if (value === undefined) {
                     return;
                 }
                 if (isObserved(value)) {
@@ -1974,6 +2002,7 @@ function sameValue(
         return (
             left.origin === right.origin &&
             left.raw === right.raw &&
+            (left.unmodeled ?? false) === (right.unmodeled ?? false) &&
             samePath(left.path, right.path) &&
             ((left.rawBasePath === undefined &&
                 right.rawBasePath === undefined) ||

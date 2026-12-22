@@ -91,18 +91,20 @@ Imported files still load, so types resolve as before. Keep any global `.d.ts`
 files in `include`. If you call Retree hooks from `.ts` files, add those files
 to both `files` and `include`.
 
-Two settings cut more without changing what the rule sees:
+Two settings can cut more:
 
 -   **Monorepos:** build `.d.ts` files for your workspace packages and point
     `compilerOptions.paths` in the lint tsconfig at them. Declarations take less
-    memory than source.
+    memory than source. They also drop decorators, so the rule may report
+    decorated members of classes that don't extend `ReactiveNode`.
 -   **JSDoc:** add `jsDocParsingMode: "none"` to `parserOptions`. Skip this if
     other rules on these files read JSDoc, such as
     `@typescript-eslint/no-deprecated`.
 
 To leave out an imported folder such as generated backend types, put a stub like
 `api.lint.d.ts` next to `api.d.ts` and set
-`"moduleSuffixes": [".lint", ""]` in the lint tsconfig's `compilerOptions`.
+`"moduleSuffixes": [".lint", ""]` in the lint tsconfig's `compilerOptions`. If
+`include` matches the original file, add it to `exclude`.
 Values typed as `any` by a stub are skipped by the rule, so it can miss reads.
 
 ## Coverage
