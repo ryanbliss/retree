@@ -73,10 +73,14 @@ type ValueInfo = Provenance | TupleValue;
 
 interface Coverage {
     hookName: string;
-    kind: CoverageKind;
     observedPath: string;
-    origin: object;
-    path: readonly string[];
+}
+
+/** Observations of one origin, keyed by path segment. */
+interface CoverageNode {
+    children: Map<string, CoverageNode>;
+    first?: Coverage;
+    kinds: Set<CoverageKind>;
 }
 
 interface HookDescriptor {
@@ -92,19 +96,6 @@ interface MemberSegment {
     node: TSESTree.MemberExpression;
 }
 
-interface ReactiveNodeImportCandidate {
-    localSymbol: ts.Symbol;
-    moduleSymbol: ts.Symbol;
-    namespace: boolean;
-}
-
-interface ReactiveNodeProgramState {
-    inspectedCandidates: WeakMap<ts.SourceFile, Set<ts.Symbol>>;
-    moduleExportResults: WeakMap<ts.Symbol, WeakMap<ts.Symbol, boolean>>;
-    moduleReexportResults: WeakMap<ts.Symbol, WeakMap<ts.Symbol, boolean>>;
-    symbol?: ts.Symbol;
-}
-
 type FunctionNode =
     | TSESTree.ArrowFunctionExpression
     | TSESTree.FunctionDeclaration
@@ -116,11 +107,12 @@ const createRule = ESLintUtils.RuleCreator(
 
 const RETREE_CORE_MODULE = "@retreejs/core";
 const RETREE_REACT_MODULE = "@retreejs/react";
-// TypeScript symbols belong to their Program. Keep canonical discovery and
-// negative module results across ESLint's per-file rule instances.
-const reactiveNodeProgramStates = new WeakMap<
+const REACTIVE_NODE_EXPORT = "ReactiveNode";
+// TypeScript symbols belong to their Program, so share one lookup across
+// ESLint's per-file rule instances.
+const reactiveNodeSymbolsByProgram = new WeakMap<
     ts.Program,
-    ReactiveNodeProgramState
+    ReadonlySet<ts.Symbol>
 >();
 
 const synchronousArrayMethods = new Set([
@@ -237,12 +229,12 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
             );
         }
 
-        const checker = services.program.getTypeChecker();
+        const tsProgram = services.program;
+        const checker = tsProgram.getTypeChecker();
         const sourceCode = context.sourceCode;
         const arrayLikeCache = new WeakMap<TSESTree.Node, boolean>();
         const importedIdentities = new Map<ts.Symbol, ImportedIdentity>();
         const importedNamespaces = new Map<ts.Symbol, NamespaceIdentity>();
-        const reactiveNodeImportCandidates: ReactiveNodeImportCandidate[] = [];
         const functionNodes: FunctionNode[] = [];
         const invalidAdditionalHookReports = new Set<string>();
         const objectLikeCache = new WeakMap<TSESTree.Node, boolean>();
@@ -252,22 +244,6 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
             TSESTree.MemberExpression,
             boolean
         >();
-        let reactiveNodeImportsInspected = false;
-        const cachedReactiveNodeProgramState = reactiveNodeProgramStates.get(
-            services.program
-        );
-        const reactiveNodeProgramState: ReactiveNodeProgramState =
-            cachedReactiveNodeProgramState ?? {
-                inspectedCandidates: new WeakMap(),
-                moduleExportResults: new WeakMap(),
-                moduleReexportResults: new WeakMap(),
-            };
-        if (cachedReactiveNodeProgramState === undefined) {
-            reactiveNodeProgramStates.set(
-                services.program,
-                reactiveNodeProgramState
-            );
-        }
 
         function getSymbol(node: TSESTree.Node): ts.Symbol | undefined {
             const cached = symbolCache.get(node);
@@ -287,13 +263,9 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                 }
 
                 const moduleName = String(statement.source.value);
-                const moduleSymbol = getSymbol(statement.source);
                 const resolvedFileName = getResolvedModuleFileName(
                     statement.source
                 );
-                if (moduleName === RETREE_CORE_MODULE) {
-                    resolveReactiveNodeTypeFromModuleSymbol(moduleSymbol);
-                }
                 validateEncounteredAdditionalHookTarget(
                     program,
                     statement,
@@ -305,18 +277,6 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                     const localSymbol = getSymbol(specifier.local);
                     if (localSymbol === undefined) {
                         continue;
-                    }
-                    if (
-                        moduleName !== RETREE_CORE_MODULE &&
-                        moduleSymbol !== undefined
-                    ) {
-                        reactiveNodeImportCandidates.push({
-                            localSymbol,
-                            moduleSymbol,
-                            namespace:
-                                specifier.type ===
-                                AST_NODE_TYPES.ImportNamespaceSpecifier,
-                        });
                     }
                     if (
                         specifier.type ===
@@ -452,13 +412,16 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
             }
 
             const callableAliases = new Map<ts.Symbol, ImportedIdentity>();
+            // Callbacks passed to a method named like an array method, with the
+            // receiver whose type decides whether they run during render.
+            const arrayCallbackReceivers = new Map<
+                FunctionNode,
+                TSESTree.Expression
+            >();
             const converterAliases = new Map<ts.Symbol, Converter>();
             const values = new Map<ts.Symbol, ValueInfo>();
-            const coverages: Coverage[] = [];
-            const coverageKeys = new Set<string>();
+            const coverageRoots = new Map<object, CoverageNode>();
             const freshOrigins = new WeakMap<TSESTree.Node, object>();
-            const originIds = new WeakMap<object, number>();
-            let nextOriginId = 1;
             let resolvedValueCache = new WeakMap<
                 TSESTree.Expression,
                 ValueInfo | null
@@ -478,8 +441,15 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
             if (!hasRetreeHook) {
                 return;
             }
-            const renderNodes = collectRenderNodes(root, callableAliases);
-            const mutatedSymbols = collectMutatedSymbols(renderNodes);
+            const renderNodes = collectRenderNodes(
+                root,
+                callableAliases,
+                arrayCallbackReceivers
+            );
+            const mutatedSymbols = collectMutatedSymbols(
+                renderNodes,
+                runsDuringRender
+            );
 
             for (let iteration = 0; iteration < 8; iteration += 1) {
                 resolvedValueCache = new WeakMap();
@@ -489,9 +459,7 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                         changed = processVariableDeclarator(node) || changed;
                     }
                     if (node.type === AST_NODE_TYPES.CallExpression) {
-                        const coverageCount = coverages.length;
                         resolveHookCall(node);
-                        changed = coverages.length !== coverageCount || changed;
                         changed =
                             bindCollectionCallbackParameters(node) || changed;
                     }
@@ -535,6 +503,25 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                 if (node.type === AST_NODE_TYPES.JSXSpreadAttribute) {
                     validateWholeValueRead(node.argument, reportedRanges);
                 }
+            }
+
+            /**
+             * Settles provisional array callbacks around a node. Inferring receiver
+             * types dominates the rule's memory, so call this only when a result
+             * depends on it.
+             */
+            function runsDuringRender(node: TSESTree.Node): boolean {
+                let current: TSESTree.Node | undefined = node;
+                while (current !== undefined && current !== root) {
+                    if (isFunctionNode(current)) {
+                        const receiver = arrayCallbackReceivers.get(current);
+                        if (receiver !== undefined && !isArrayLike(receiver)) {
+                            return false;
+                        }
+                    }
+                    current = getParent(current);
+                }
+                return true;
             }
 
             function seedCallableAliases(
@@ -682,8 +669,10 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                     const key = getMemberKey(unwrapped);
                     if (
                         key === undefined ||
-                        !isObjectLike(unwrapped) ||
-                        hasUnmodeledRetreeSemantics(unwrapped)
+                        // Cheaper first: a ReactiveNode owner settles this
+                        // without inferring the member's own type.
+                        hasUnmodeledRetreeSemantics(unwrapped) ||
+                        !isObjectLike(unwrapped)
                     ) {
                         return undefined;
                     }
@@ -752,13 +741,14 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                     return undefined;
                 }
 
-                const coverageKind = getCoverageKind(descriptor, call);
-                addCoverage(
-                    nodeValue,
-                    coverageKind,
-                    descriptor.hookName,
-                    sourceCode.getText(firstArgument)
-                );
+                if (runsDuringRender(call)) {
+                    addCoverage(
+                        nodeValue,
+                        getCoverageKind(descriptor, call),
+                        descriptor.hookName,
+                        sourceCode.getText(firstArgument)
+                    );
+                }
 
                 if (descriptor.kind === "raw") {
                     const rawValue: Provenance = {
@@ -842,32 +832,12 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                 hookName: string,
                 observedPath: string
             ): void {
-                const originId = getOriginId(value.origin);
-                const key = `${originId}:${value.path.join(
-                    "/"
-                )}:${kind}:${hookName}`;
-                if (coverageKeys.has(key)) {
-                    return;
+                let node = getOrCreateCoverage(coverageRoots, value.origin);
+                for (const segment of value.path) {
+                    node = getOrCreateCoverage(node.children, segment);
                 }
-                coverageKeys.add(key);
-                coverages.push({
-                    hookName,
-                    kind,
-                    observedPath,
-                    origin: value.origin,
-                    path: value.path,
-                });
-            }
-
-            function getOriginId(origin: object): number {
-                const existing = originIds.get(origin);
-                if (existing !== undefined) {
-                    return existing;
-                }
-                const id = nextOriginId;
-                nextOriginId += 1;
-                originIds.set(origin, id);
-                return id;
+                node.kinds.add(kind);
+                node.first ??= { hookName, observedPath };
             }
 
             function getFreshOrigin(node: TSESTree.Node): object {
@@ -986,10 +956,7 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
             function bindCollectionCallbackParameters(
                 call: TSESTree.CallExpression
             ): boolean {
-                if (
-                    call.callee.type !== AST_NODE_TYPES.MemberExpression ||
-                    !isArrayLike(call.callee.object)
-                ) {
+                if (call.callee.type !== AST_NODE_TYPES.MemberExpression) {
                     return false;
                 }
                 const methodName = getMemberKey(call.callee);
@@ -999,12 +966,15 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                 ) {
                     return false;
                 }
-                const collection = resolveValue(call.callee.object);
-                if (collection?.kind !== "provenance") {
-                    return false;
-                }
                 const callback = call.arguments[0];
                 if (callback === undefined || !isFunctionNode(callback)) {
+                    return false;
+                }
+                const collection = resolveValue(call.callee.object);
+                if (
+                    collection?.kind !== "provenance" ||
+                    !isArrayLike(call.callee.object)
+                ) {
                     return false;
                 }
                 const element = appendPath(collection, "*");
@@ -1041,7 +1011,10 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                     }
                     return bindPattern(declaration.id, element);
                 }
-                if (statement.left.type === AST_NODE_TYPES.Identifier) {
+                if (
+                    statement.left.type === AST_NODE_TYPES.Identifier &&
+                    runsDuringRender(statement)
+                ) {
                     return bindPattern(statement.left, element);
                 }
                 return false;
@@ -1062,15 +1035,18 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
 
                 let current = baseValue;
                 for (const segment of flattened.segments) {
-                    const coveringObservation =
-                        findCoveringObservation(current);
-                    if (coveringObservation === undefined) {
+                    if (!isObserved(current)) {
                         reportMissingCoverage(
                             expression,
                             segment,
                             current,
                             reported
                         );
+                        return;
+                    }
+                    // Nothing is read off the last segment, so its type is
+                    // irrelevant.
+                    if (segment.node === expression) {
                         return;
                     }
                     if (hasUnmodeledRetreeSemantics(segment.node)) {
@@ -1113,7 +1089,7 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                 if (value?.kind !== "provenance") {
                     return;
                 }
-                if (findCoveringObservation(value) !== undefined) {
+                if (isObserved(value)) {
                     return;
                 }
                 const rangeKey = `${expression.range[0]}:${expression.range[1]}`;
@@ -1144,7 +1120,7 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                     if (key === undefined) {
                         continue;
                     }
-                    if (findCoveringObservation(value) === undefined) {
+                    if (!isObserved(value)) {
                         const rangeKey = `${property.range[0]}:${property.range[1]}`;
                         if (reported.has(rangeKey)) {
                             continue;
@@ -1208,6 +1184,9 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                 ownerPath: string,
                 owner: Provenance
             ): void {
+                if (!runsDuringRender(node)) {
+                    return;
+                }
                 const nearest = findNearestObservation(owner);
                 if (owner.raw) {
                     const rawBasePath = owner.rawBasePath ?? [];
@@ -1251,49 +1230,33 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                 });
             }
 
-            function findCoveringObservation(
-                value: Provenance
-            ): Coverage | undefined {
-                let best: Coverage | undefined;
-                for (const coverage of coverages) {
-                    if (coverage.origin !== value.origin) {
-                        continue;
+            function isObserved(value: Provenance): boolean {
+                let node = coverageRoots.get(value.origin);
+                for (const segment of value.path) {
+                    if (node === undefined) {
+                        return false;
                     }
-                    const covers =
-                        (coverage.kind === "own" &&
-                            samePath(coverage.path, value.path)) ||
-                        (coverage.kind === "tree" &&
-                            pathStartsWith(value.path, coverage.path));
-                    if (
-                        covers &&
-                        (best === undefined ||
-                            coverage.path.length > best.path.length)
-                    ) {
-                        best = coverage;
+                    if (node.kinds.has("tree")) {
+                        return true;
                     }
+                    node = node.children.get(segment);
                 }
-                return best;
+                return node !== undefined && node.kinds.size > 0;
             }
 
             function findNearestObservation(
                 value: Provenance
             ): Coverage | undefined {
-                let best: Coverage | undefined;
-                for (const coverage of coverages) {
-                    if (
-                        coverage.origin !== value.origin ||
-                        !pathStartsWith(value.path, coverage.path)
-                    ) {
-                        continue;
+                let node = coverageRoots.get(value.origin);
+                let nearest = node?.first;
+                for (const segment of value.path) {
+                    node = node?.children.get(segment);
+                    if (node === undefined) {
+                        break;
                     }
-                    if (
-                        best === undefined ||
-                        coverage.path.length > best.path.length
-                    ) {
-                        best = coverage;
-                    }
+                    nearest = node.first ?? nearest;
                 }
-                return best;
+                return nearest;
             }
         }
 
@@ -1327,7 +1290,8 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
 
         function collectRenderNodes(
             root: FunctionNode,
-            callableAliases: Map<ts.Symbol, ImportedIdentity>
+            callableAliases: Map<ts.Symbol, ImportedIdentity>,
+            arrayCallbackReceivers: Map<FunctionNode, TSESTree.Expression>
         ): TSESTree.Node[] {
             const nodes: TSESTree.Node[] = [];
             walkRenderNode(root.body);
@@ -1364,10 +1328,11 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                         continue;
                     }
                     if (
-                        isSynchronousRenderCallback(
+                        isPossibleRenderCallback(
                             call,
                             index,
-                            callableAliases
+                            callableAliases,
+                            arrayCallbackReceivers
                         )
                     ) {
                         walkRenderNode(argument.body);
@@ -1376,10 +1341,11 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
             }
         }
 
-        function isSynchronousRenderCallback(
+        function isPossibleRenderCallback(
             call: TSESTree.CallExpression,
             argumentIndex: number,
-            callableAliases: Map<ts.Symbol, ImportedIdentity>
+            callableAliases: Map<ts.Symbol, ImportedIdentity>,
+            arrayCallbackReceivers: Map<FunctionNode, TSESTree.Expression>
         ): boolean {
             if (argumentIndex !== 0) {
                 return false;
@@ -1394,17 +1360,21 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
             ) {
                 return true;
             }
-            if (
-                call.callee.type !== AST_NODE_TYPES.MemberExpression ||
-                !isArrayLike(call.callee.object)
-            ) {
+            if (call.callee.type !== AST_NODE_TYPES.MemberExpression) {
                 return false;
             }
             const methodName = getMemberKey(call.callee);
-            return (
-                methodName !== undefined &&
-                synchronousArrayMethods.has(methodName)
-            );
+            if (
+                methodName === undefined ||
+                !synchronousArrayMethods.has(methodName)
+            ) {
+                return false;
+            }
+            const callback = call.arguments[argumentIndex];
+            if (isFunctionNode(callback)) {
+                arrayCallbackReceivers.set(callback, call.callee.object);
+            }
+            return true;
         }
 
         function isArrayLike(expression: TSESTree.Expression): boolean {
@@ -1505,15 +1475,9 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
                 result =
                     constraint !== undefined && typeIsReactiveNode(constraint);
             } else {
-                discoverReactiveNodeType(type, 0, new Set());
-                if (reactiveNodeProgramState.symbol === undefined) {
-                    discoverReactiveNodeTypeFromImports();
-                }
                 result = typeDerivesFromReactiveNode(type, new Set());
             }
-            if (reactiveNodeProgramState.symbol !== undefined) {
-                reactiveNodeTypeCache.set(type, result);
-            }
+            reactiveNodeTypeCache.set(type, result);
             return result;
         }
 
@@ -1521,10 +1485,7 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
             type: ts.Type,
             visited: Set<ts.Type>
         ): boolean {
-            if (
-                reactiveNodeProgramState.symbol === undefined ||
-                visited.has(type)
-            ) {
+            if (visited.has(type)) {
                 return false;
             }
             visited.add(type);
@@ -1534,7 +1495,7 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
             // that member public in a future core refactor must not widen this
             // bailout to application objects with a similar public shape.
             const symbol = type.aliasSymbol ?? type.getSymbol();
-            if (symbol === reactiveNodeProgramState.symbol) {
+            if (symbol !== undefined && isReactiveNodeSymbol(symbol)) {
                 return true;
             }
             if ((type.flags & ts.TypeFlags.Object) === 0) {
@@ -1552,313 +1513,59 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
             );
         }
 
-        function discoverReactiveNodeType(
-            type: ts.Type,
-            depth: number,
-            visited: Set<ts.Type>
-        ): void {
-            if (
-                reactiveNodeProgramState.symbol !== undefined ||
-                depth > 4 ||
-                visited.has(type)
-            ) {
-                return;
-            }
-            visited.add(type);
-
-            const symbol = type.aliasSymbol ?? type.getSymbol();
-            const baseTypes = getClassOrInterfaceBaseTypes(type);
-            const candidateSymbols = [
-                symbol,
-                ...baseTypes.map(
-                    (baseType) => baseType.aliasSymbol ?? baseType.getSymbol()
-                ),
-            ].filter((candidate) => candidate !== undefined);
-            for (const declaration of symbol?.declarations ?? []) {
-                for (const candidateSymbol of candidateSymbols) {
-                    resolveReactiveNodeTypeFromSourceFile(
-                        declaration.getSourceFile(),
-                        candidateSymbol
-                    );
-                    if (reactiveNodeProgramState.symbol !== undefined) {
-                        return;
-                    }
-                }
-            }
-
-            for (const baseType of baseTypes) {
-                discoverReactiveNodeType(baseType, depth + 1, visited);
-                if (reactiveNodeProgramState.symbol !== undefined) {
-                    return;
-                }
-            }
-        }
-
-        function getClassOrInterfaceBaseTypes(
-            type: ts.Type
-        ): readonly ts.BaseType[] {
-            if ((type.flags & ts.TypeFlags.Object) === 0) {
-                return [];
-            }
-            const objectType = type as ts.ObjectType;
-            if (
-                (objectType.objectFlags & ts.ObjectFlags.ClassOrInterface) ===
-                0
-            ) {
-                return [];
-            }
-            return (type as ts.InterfaceType).getBaseTypes() ?? [];
-        }
-
-        function resolveReactiveNodeTypeFromSourceFile(
-            sourceFile: ts.SourceFile,
-            candidateSymbol: ts.Symbol
-        ): void {
-            if (reactiveNodeProgramState.symbol !== undefined) {
-                return;
-            }
-            const inspectedSymbols =
-                reactiveNodeProgramState.inspectedCandidates.get(sourceFile) ??
-                new Set();
-            if (inspectedSymbols.has(candidateSymbol)) {
-                return;
-            }
-            inspectedSymbols.add(candidateSymbol);
-            reactiveNodeProgramState.inspectedCandidates.set(
-                sourceFile,
-                inspectedSymbols
-            );
-
-            for (const statement of sourceFile.statements) {
-                if (
-                    !ts.isImportDeclaration(statement) &&
-                    !ts.isExportDeclaration(statement)
-                ) {
-                    continue;
-                }
-                const moduleSpecifier = statement.moduleSpecifier;
-                if (
-                    moduleSpecifier === undefined ||
-                    !ts.isStringLiteral(moduleSpecifier)
-                ) {
-                    continue;
-                }
-                const moduleSymbol =
-                    checker.getSymbolAtLocation(moduleSpecifier);
-                if (
-                    moduleSymbol === undefined ||
-                    !moduleExportsSymbol(moduleSymbol, candidateSymbol)
-                ) {
-                    continue;
-                }
-                if (
-                    (moduleSpecifier.text === RETREE_CORE_MODULE &&
-                        moduleExportsNamedSymbol(
-                            moduleSymbol,
-                            "ReactiveNode",
-                            candidateSymbol
-                        )) ||
-                    moduleReexportsCoreSymbol(moduleSymbol, candidateSymbol)
-                ) {
-                    reactiveNodeProgramState.symbol = candidateSymbol;
-                    return;
-                }
-            }
-        }
-
-        function moduleReexportsCoreSymbol(
-            moduleSymbol: ts.Symbol,
-            candidateSymbol: ts.Symbol
-        ): boolean {
-            const cached = reactiveNodeProgramState.moduleReexportResults
-                .get(moduleSymbol)
-                ?.get(candidateSymbol);
-            if (cached !== undefined) {
-                return cached;
-            }
-            const result = walkModuleReexportsCoreSymbol(
-                moduleSymbol,
-                candidateSymbol,
-                1,
-                new Set()
-            );
-            let moduleResults =
-                reactiveNodeProgramState.moduleReexportResults.get(
-                    moduleSymbol
-                );
-            if (moduleResults === undefined) {
-                moduleResults = new WeakMap();
-                reactiveNodeProgramState.moduleReexportResults.set(
-                    moduleSymbol,
-                    moduleResults
-                );
-            }
-            moduleResults.set(candidateSymbol, result);
-            return result;
-        }
-
-        function walkModuleReexportsCoreSymbol(
-            moduleSymbol: ts.Symbol,
-            candidateSymbol: ts.Symbol,
-            depth: number,
-            visited: Set<ts.Symbol>
-        ): boolean {
-            if (depth >= 4 || visited.has(moduleSymbol)) {
+        function isReactiveNodeSymbol(symbol: ts.Symbol): boolean {
+            if (symbol.getName() !== REACTIVE_NODE_EXPORT) {
                 return false;
             }
-            visited.add(moduleSymbol);
-            for (const declaration of moduleSymbol.declarations ?? []) {
-                for (const statement of declaration.getSourceFile()
-                    .statements) {
+            let symbols = reactiveNodeSymbolsByProgram.get(tsProgram);
+            if (symbols === undefined) {
+                symbols = collectReactiveNodeSymbols();
+                reactiveNodeSymbolsByProgram.set(tsProgram, symbols);
+            }
+            return symbols.has(symbol);
+        }
+
+        function collectReactiveNodeSymbols(): Set<ts.Symbol> {
+            const symbols = new Set<ts.Symbol>();
+            const inspectedModules = new Set<ts.Symbol>();
+            for (const sourceFile of tsProgram.getSourceFiles()) {
+                for (const statement of sourceFile.statements) {
                     if (
                         !ts.isImportDeclaration(statement) &&
                         !ts.isExportDeclaration(statement)
                     ) {
                         continue;
                     }
-                    const moduleSpecifier = statement.moduleSpecifier;
+                    const specifier = statement.moduleSpecifier;
                     if (
-                        moduleSpecifier === undefined ||
-                        !ts.isStringLiteral(moduleSpecifier)
+                        specifier === undefined ||
+                        !ts.isStringLiteral(specifier) ||
+                        specifier.text !== RETREE_CORE_MODULE
                     ) {
                         continue;
                     }
-                    const nextModuleSymbol =
-                        checker.getSymbolAtLocation(moduleSpecifier);
+                    const moduleSymbol = checker.getSymbolAtLocation(specifier);
                     if (
-                        nextModuleSymbol === undefined ||
-                        !moduleExportsSymbol(nextModuleSymbol, candidateSymbol)
+                        moduleSymbol === undefined ||
+                        inspectedModules.has(moduleSymbol)
                     ) {
                         continue;
                     }
-                    if (
-                        moduleSpecifier.text === RETREE_CORE_MODULE &&
-                        moduleExportsNamedSymbol(
-                            nextModuleSymbol,
-                            "ReactiveNode",
-                            candidateSymbol
-                        )
-                    ) {
-                        return true;
+                    inspectedModules.add(moduleSymbol);
+                    const exported = checker.tryGetMemberInModuleExports(
+                        REACTIVE_NODE_EXPORT,
+                        moduleSymbol
+                    );
+                    if (exported === undefined) {
+                        continue;
                     }
-                    if (
-                        walkModuleReexportsCoreSymbol(
-                            nextModuleSymbol,
-                            candidateSymbol,
-                            depth + 1,
-                            visited
-                        )
-                    ) {
-                        return true;
+                    const symbol = resolveAlias(exported);
+                    if (symbol !== undefined) {
+                        symbols.add(symbol);
                     }
                 }
             }
-            return false;
-        }
-
-        function discoverReactiveNodeTypeFromImports(): void {
-            if (
-                reactiveNodeImportsInspected ||
-                reactiveNodeProgramState.symbol !== undefined
-            ) {
-                return;
-            }
-            reactiveNodeImportsInspected = true;
-            for (const candidate of reactiveNodeImportCandidates) {
-                let candidateSymbol: ts.Symbol | undefined;
-                if (candidate.namespace) {
-                    const exportedSymbol = checker
-                        .getExportsOfModule(candidate.moduleSymbol)
-                        .find(
-                            (exported) => exported.getName() === "ReactiveNode"
-                        );
-                    if (exportedSymbol !== undefined) {
-                        candidateSymbol = resolveAlias(exportedSymbol);
-                    }
-                } else {
-                    candidateSymbol = resolveAlias(candidate.localSymbol);
-                }
-                if (candidateSymbol === undefined) {
-                    continue;
-                }
-                if (candidateSymbol.getName() !== "ReactiveNode") {
-                    continue;
-                }
-                if (
-                    moduleReexportsCoreSymbol(
-                        candidate.moduleSymbol,
-                        candidateSymbol
-                    )
-                ) {
-                    reactiveNodeProgramState.symbol = candidateSymbol;
-                    return;
-                }
-            }
-        }
-
-        function moduleExportsSymbol(
-            moduleSymbol: ts.Symbol,
-            candidateSymbol: ts.Symbol
-        ): boolean {
-            const cached = reactiveNodeProgramState.moduleExportResults
-                .get(moduleSymbol)
-                ?.get(candidateSymbol);
-            if (cached !== undefined) {
-                return cached;
-            }
-            const result = checker
-                .getExportsOfModule(moduleSymbol)
-                .some(
-                    (exportedSymbol) =>
-                        resolveAlias(exportedSymbol) === candidateSymbol
-                );
-            let moduleResults =
-                reactiveNodeProgramState.moduleExportResults.get(moduleSymbol);
-            if (moduleResults === undefined) {
-                moduleResults = new WeakMap();
-                reactiveNodeProgramState.moduleExportResults.set(
-                    moduleSymbol,
-                    moduleResults
-                );
-            }
-            moduleResults.set(candidateSymbol, result);
-            return result;
-        }
-
-        function moduleExportsNamedSymbol(
-            moduleSymbol: ts.Symbol,
-            exportName: string,
-            candidateSymbol: ts.Symbol
-        ): boolean {
-            const exportedSymbol = checker
-                .getExportsOfModule(moduleSymbol)
-                .find((candidate) => candidate.name === exportName);
-            if (exportedSymbol === undefined) {
-                return false;
-            }
-            return resolveAlias(exportedSymbol) === candidateSymbol;
-        }
-
-        function resolveReactiveNodeTypeFromModuleSymbol(
-            moduleSymbol: ts.Symbol | undefined
-        ): void {
-            if (
-                moduleSymbol === undefined ||
-                reactiveNodeProgramState.symbol !== undefined
-            ) {
-                return;
-            }
-            const exportedSymbol = checker
-                .getExportsOfModule(moduleSymbol)
-                .find((candidate) => candidate.getName() === "ReactiveNode");
-            if (exportedSymbol === undefined) {
-                return;
-            }
-            const canonicalSymbol = resolveAlias(exportedSymbol);
-            if (canonicalSymbol === undefined) {
-                return;
-            }
-            reactiveNodeProgramState.symbol = canonicalSymbol;
+            return symbols;
         }
 
         function resolveCallableIdentity(
@@ -2020,14 +1727,21 @@ export const noUnobservedReactRead = createRule<Options, MessageIds>({
         }
 
         function collectMutatedSymbols(
-            nodes: readonly TSESTree.Node[]
+            nodes: readonly TSESTree.Node[],
+            runsDuringRender: (node: TSESTree.Node) => boolean
         ): Set<ts.Symbol> {
             const mutated = new Set<ts.Symbol>();
             for (const node of nodes) {
-                if (node.type === AST_NODE_TYPES.AssignmentExpression) {
+                if (
+                    node.type === AST_NODE_TYPES.AssignmentExpression &&
+                    runsDuringRender(node)
+                ) {
                     collectAssignedSymbols(node.left, mutated);
                 }
-                if (node.type === AST_NODE_TYPES.UpdateExpression) {
+                if (
+                    node.type === AST_NODE_TYPES.UpdateExpression &&
+                    runsDuringRender(node)
+                ) {
                     collectAssignedSymbols(node.argument, mutated);
                 }
             }
@@ -2226,6 +1940,19 @@ function getPropertyKey(property: TSESTree.Property): string | undefined {
     return undefined;
 }
 
+function getOrCreateCoverage<Key>(
+    nodes: Map<Key, CoverageNode>,
+    key: Key
+): CoverageNode {
+    const existing = nodes.get(key);
+    if (existing !== undefined) {
+        return existing;
+    }
+    const created: CoverageNode = { children: new Map(), kinds: new Set() };
+    nodes.set(key, created);
+    return created;
+}
+
 function appendPath(value: Provenance, segment: string): Provenance {
     return {
         ...value,
@@ -2362,7 +2089,11 @@ function isJsxKeyExpression(expression: TSESTree.MemberExpression): boolean {
 }
 
 function getParent(node: TSESTree.Node): TSESTree.Node | undefined {
-    return (node as TSESTree.Node & { parent?: TSESTree.Node }).parent;
+    // ESLint sets the Program node's parent to null.
+    return (
+        (node as TSESTree.Node & { parent?: TSESTree.Node | null }).parent ??
+        undefined
+    );
 }
 
 function isFunctionNode(node: unknown): node is FunctionNode {

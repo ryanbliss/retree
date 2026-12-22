@@ -14,7 +14,7 @@ describe("@retreejs/react-eslint-plugin configuration", () => {
         expect(config).toMatchObject({
             name: "@retreejs/react-eslint-plugin/typescript",
             files: ["**/*.{ts,tsx}"],
-            ignores: ["**/*.spec.{ts,tsx}", "**/*.test.{ts,tsx}"],
+            ignores: ["**/*.d.ts", "**/*.spec.{ts,tsx}", "**/*.test.{ts,tsx}"],
             languageOptions: {
                 parserOptions: {
                     projectService: true,
